@@ -165,6 +165,14 @@ type Client struct {
 	lastSpawn time.Time
 	lastErr   error
 
+	// closing and live let Close end a stdin write that is blocked with mu
+	// held, which it could otherwise never get past (see writeLocked). Close
+	// sets closing and then reads live; a spawn stores live before any write
+	// checks closing. So either Close sees the child's stdin and closes it, or
+	// the write sees closing and is not attempted.
+	closing atomic.Bool
+	live    atomic.Pointer[liveStdin]
+
 	// Cached MCP handshake: replayed to respawned children, served to
 	// late-joining clients.
 	initParams json.RawMessage
@@ -174,6 +182,9 @@ type Client struct {
 	pmu     sync.Mutex
 	pending map[uint64]pendingCall
 }
+
+// liveStdin is the current child's stdin, for Close to reach without mu.
+type liveStdin struct{ w io.Closer }
 
 // NewClient creates a client for one stdio server. The child process is
 // spawned lazily on first use.
@@ -214,10 +225,7 @@ func (c *Client) Call(ctx context.Context, body []byte) ([]byte, error) {
 		c.pmu.Unlock()
 	}()
 
-	timeout := c.cfg.RequestTimeout
-	if timeout <= 0 {
-		timeout = defaultRequestTimeout
-	}
+	timeout := c.requestTimeout()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 
@@ -296,8 +304,35 @@ func (c *Client) sendCall(req wireMsg, id uint64) (chan callResult, error) {
 	return ch, nil
 }
 
+func (c *Client) requestTimeout() time.Duration {
+	if c.cfg.RequestTimeout > 0 {
+		return c.cfg.RequestTimeout
+	}
+	return defaultRequestTimeout
+}
+
+// writeLocked writes one line to the child's stdin. A child that has stopped
+// reading its stdin blocks the write once the pipe is full, and mu is held
+// here, so the write is bounded: after the request timeout the child is killed
+// and its stdin closed, which ends the write. The kill is needed anyway, since
+// part of the line may already be in the pipe and the stream is then no longer
+// usable; the next call respawns the child. Closing stdin covers a descendant
+// that still holds the read end after the kill.
 func (c *Client) writeLocked(line []byte) error {
-	if _, err := c.stdin.Write(append(line, '\n')); err != nil {
+	if c.closing.Load() {
+		return errors.New("stdio client closed")
+	}
+	stdin, proc, timeout := c.stdin, c.proc, c.requestTimeout()
+	watchdog := time.AfterFunc(timeout, func() {
+		proc.killGroup()
+		_ = stdin.Close()
+	})
+	_, err := stdin.Write(append(line, '\n'))
+	if !watchdog.Stop() {
+		// The watchdog fired, so the child is gone whatever Write returned.
+		err = fmt.Errorf("the server did not read its stdin for %s and was stopped", timeout)
+	}
+	if err != nil {
 		c.lastErr = err
 		return fmt.Errorf("writing to %q: %w", c.cfg.Command, err)
 	}
@@ -305,7 +340,7 @@ func (c *Client) writeLocked(line []byte) error {
 }
 
 func (c *Client) ensureStartedLocked() error {
-	if c.closed {
+	if c.closed || c.closing.Load() {
 		return errors.New("stdio client closed")
 	}
 	if c.running {
@@ -361,6 +396,7 @@ func (c *Client) ensureStartedLocked() error {
 	c.cmd = cmd
 	c.proc = newReaper(cmd)
 	c.stdin = stdin
+	c.live.Store(&liveStdin{w: stdin})
 	c.exited = make(chan struct{})
 	c.gen++
 	c.running = true
@@ -707,8 +743,14 @@ func (c *Client) Probe(context.Context) error {
 // child runs in its own process group and the whole group is killed (while the
 // child is still unreaped, see reaper), so grandchildren do not outlive the
 // gateway. Elsewhere only the child is killed. Either way a grandchild holding
-// the child's pipes cannot stall Close.
+// the child's pipes cannot stall Close, and neither can a write that is blocked
+// on a child that stopped reading its stdin: closing stdin here, before taking
+// mu, ends that write so its holder releases mu.
 func (c *Client) Close() error {
+	c.closing.Store(true)
+	if l := c.live.Load(); l != nil {
+		_ = l.w.Close()
+	}
 	c.mu.Lock()
 	c.closed = true
 	cmd, proc, stdin, exited, running := c.cmd, c.proc, c.stdin, c.exited, c.running
