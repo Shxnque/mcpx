@@ -54,6 +54,13 @@ func Middleware(cfg config.AuthConfig) func(http.Handler) http.Handler {
 				}
 				client = name
 			case "oauth":
+				if validator == nil {
+					// No oauth section to validate against. Config
+					// validation rejects this; fail closed if it
+					// was bypassed.
+					httperr.Write(w, http.StatusUnauthorized, httperr.CodeUnauthorized, "authentication is misconfigured")
+					return
+				}
 				h := r.Header.Get("Authorization")
 				if !strings.HasPrefix(h, "Bearer ") {
 					w.Header().Set("WWW-Authenticate", challenge(validator.cfg.Resource))

@@ -506,20 +506,23 @@ func authOn(cfg *config.Config) bool {
 	return cfg.Auth != nil && cfg.Auth.Enabled && cfg.Auth.Type != "none"
 }
 
-// authIgnoredWarning returns a warning when the auth block looks set up
-// (a type, token, clients, header or oauth section) but enabled is not
-// true, so none of it is used and the gateway takes requests without
-// credentials. It is a warning and not an error so that a config which
-// parks a disabled block keeps loading. It returns "" when there is
-// nothing to warn about, including for type "none", which asks for no auth
-// anyway. The warning names the keys that are set, never their values.
+// authIgnoredWarning returns a warning when the auth block carries settings
+// that are not used because auth is off: enabled is not true, or type is
+// "none". The settings are token, clients, header, an oauth section, and a
+// type other than "none" on a disabled block. The gateway then takes
+// requests without credentials, which may not be what the operator meant.
+// It is a warning and not an error so that a config which parks a disabled
+// block keeps loading. A block with only type "none" asks for no auth and
+// sets nothing else, so it gets no warning. The warning names the keys that
+// are set, never their values.
 func authIgnoredWarning(cfg *config.Config) string {
 	a := cfg.Auth
-	if a == nil || a.Enabled || a.Type == "none" {
+	if a == nil || authOn(cfg) {
 		return ""
 	}
+	none := a.Type == "none"
 	var set []string
-	if a.Type != "" {
+	if a.Type != "" && !none {
 		set = append(set, "type")
 	}
 	if a.Token != "" {
@@ -537,7 +540,21 @@ func authIgnoredWarning(cfg *config.Config) string {
 	if len(set) == 0 {
 		return ""
 	}
-	return "auth block sets " + strings.Join(set, ", ") + " but auth.enabled is not true, so it is ignored and requests need no credentials. Set auth.enabled: true to turn auth on, or remove the block"
+	var why, fix string
+	switch {
+	case !a.Enabled && none:
+		why = `auth.enabled is not true and auth.type is "none"`
+		fix = "set auth.enabled: true and auth.type to bearer, api_key or oauth"
+	case none:
+		why = `auth.type is "none"`
+		fix = "set auth.type to bearer, api_key or oauth"
+	default:
+		why = "auth.enabled is not true"
+		fix = "set auth.enabled: true"
+	}
+	return "auth block sets " + strings.Join(set, ", ") + " but " + why +
+		", so it is ignored and requests need no credentials. To turn auth on, " + fix +
+		"; otherwise remove the unused keys"
 }
 
 // rebindingWarning returns a warning when a web page can reach an

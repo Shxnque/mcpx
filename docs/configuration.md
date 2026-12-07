@@ -104,7 +104,7 @@ Send `SIGHUP` to force a reload at any time: `kill -HUP $(pidof mcpx)`. A reload
 
 `auth.type` is required whenever `auth.enabled` is `true`. A config with `enabled: true` and a missing or empty `type` is rejected at startup and on reload with `auth.type is required when auth.enabled is true ("bearer", "api_key", "oauth" or "none")`. To run without authentication on purpose, leave the `auth` block out (the local-development default) or set `type: none`. mcpx treats `type: none` as auth off: the startup log shows `auth=false` and the [DNS-rebinding warning](#host-check-dns-rebinding) still applies.
 
-If the `auth` block sets a `type`, `token`, `clients`, `header` or `oauth` section while `enabled` is not `true`, the block is ignored and requests need no credentials. mcpx logs a warning at startup and on every reload when it sees this, so a block that was meant to be on does not stay off unnoticed.
+mcpx logs a warning at startup and on every reload when the `auth` block has settings that are not used because auth is off. Auth is off when `enabled` is not `true`, or when `type` is `none`. The warning appears if, in that state, the block sets `token`, `clients`, `header` or an `oauth` section, or (on a block that is not enabled) a `type` other than `none`. It names the keys that are set and never their values, and the config still loads, so a block that is parked on purpose keeps working. A block with only `type: none` and nothing else gets no warning.
 
 - `bearer`: the client sends `Authorization: Bearer <token>`.
 - `api_key`: the client sends the key in a header, `X-API-Key` unless `auth.header` names another.

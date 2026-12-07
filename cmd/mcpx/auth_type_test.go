@@ -168,6 +168,12 @@ func TestAuthIgnoredWarning(t *testing.T) {
 		{"disabled, header", &config.AuthConfig{Header: "X-Key"}, []string{"header"}},
 		{"disabled, oauth", &config.AuthConfig{OAuth: &config.OAuthConfig{Resource: "https://gw.example.com"}}, []string{"oauth"}},
 		{"disabled, parked block", &config.AuthConfig{Type: "bearer", Token: "hunter2-value"}, []string{"type", "token"}},
+		// type "none" is auth off too: credentials next to it are ignored.
+		{"disabled none, token", &config.AuthConfig{Type: "none", Token: "hunter2-value"}, []string{"token"}},
+		{"enabled none, token", &config.AuthConfig{Enabled: true, Type: "none", Token: "hunter2-value"}, []string{"token"}},
+		{"enabled none, clients", &config.AuthConfig{Enabled: true, Type: "none", Clients: []config.ClientCredential{{Name: "ci", Token: "hunter2-value"}}}, []string{"clients"}},
+		{"enabled none, header", &config.AuthConfig{Enabled: true, Type: "none", Header: "X-Key"}, []string{"header"}},
+		{"enabled none, oauth", &config.AuthConfig{Enabled: true, Type: "none", OAuth: &config.OAuthConfig{Resource: "https://gw.example.com"}}, []string{"oauth"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -178,8 +184,21 @@ func TestAuthIgnoredWarning(t *testing.T) {
 				}
 				return
 			}
-			if !strings.Contains(got, "auth.enabled") {
+			// The warning says why auth is off: enabled is not true,
+			// type is "none", or both.
+			if !tt.auth.Enabled && !strings.Contains(got, "auth.enabled is not true") {
 				t.Fatalf("warning does not mention auth.enabled: %q", got)
+			}
+			if tt.auth.Enabled && strings.Contains(got, "auth.enabled is not true") {
+				t.Fatalf("warning blames auth.enabled, which is true: %q", got)
+			}
+			if tt.auth.Type == "none" {
+				if !strings.Contains(got, `auth.type is "none"`) {
+					t.Fatalf("warning does not mention auth.type none: %q", got)
+				}
+				if strings.Contains(got, "sets type") {
+					t.Fatalf("warning lists type none as an ignored key: %q", got)
+				}
 			}
 			for _, n := range tt.names {
 				if !strings.Contains(got, "sets "+n) && !strings.Contains(got, ", "+n) {

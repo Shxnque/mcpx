@@ -88,7 +88,7 @@ It also runs only on `tools/call` arguments and their replies, and on stream rep
 
 ## Hardening checklist
 
-- Set `auth.enabled: true` together with an `auth.type` of `bearer`, `api_key` or `oauth` (prefer `oauth` with audience validation in production). Both keys are needed: `enabled: true` without a `type` is rejected at startup, and a block with a `type` or token but without `enabled: true` is ignored with a warning ([details](configuration.md#authentication)).
+- Set `auth.enabled: true` together with an `auth.type` of `bearer`, `api_key` or `oauth` (prefer `oauth` with audience validation in production). Both keys are needed: `enabled: true` without a `type` is rejected at startup, and a block that sets a `type` or credentials but leaves auth off (no `enabled: true`, or `type: none`) is ignored with a warning ([details](configuration.md#authentication)).
 - Use `policy.allow_tools` (allow-list) rather than only deny-lists.
 - Enable `inspection.tool_integrity: enforce` and `inspection.filter_tools_list: true`.
 - Consider `inspection.dlp` (`arguments: block`, `results: redact`) when tools can reach credentials.

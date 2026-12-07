@@ -3,6 +3,7 @@ package auth_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/rohitgollarahalli/mcpx/internal/auth"
@@ -224,5 +225,32 @@ func TestMiddleware_NonePassesThrough(t *testing.T) {
 	}
 	if got != "Bearer for-the-backend" {
 		t.Fatalf("Authorization = %q, want it untouched", got)
+	}
+}
+
+// type "oauth" with no oauth section has no validator to check a token
+// with. Config validation rejects it; if that is bypassed the middleware
+// must answer 401, not panic or pass the request on.
+func TestMiddleware_OAuthWithoutConfigFailsClosed(t *testing.T) {
+	called := false
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })
+	h := auth.Middleware(config.AuthConfig{Enabled: true, Type: "oauth"})(next)
+
+	for _, hdr := range []string{"", "Bearer some.jwt.value", "Basic abc"} {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		if hdr != "" {
+			req.Header.Set("Authorization", hdr)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("Authorization %q: status = %d, want 401", hdr, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "authentication is misconfigured") {
+			t.Fatalf("Authorization %q: body = %q, want the misconfigured message", hdr, rec.Body.String())
+		}
+	}
+	if called {
+		t.Fatal("next handler was called without an oauth validator")
 	}
 }
