@@ -209,13 +209,16 @@ func main() {
 	if w := rebindingWarning(cfg); w != "" {
 		slog.Warn(w, "listen", cfg.Listen)
 	}
+	if w := authIgnoredWarning(cfg); w != "" {
+		slog.Warn(w)
+	}
 
 	go func() {
 		slog.Info("mcpx gateway starting",
 			"version", version,
 			"listen", cfg.Listen,
 			"servers", len(cfg.Servers),
-			"auth", cfg.Auth != nil && cfg.Auth.Enabled,
+			"auth", authOn(cfg),
 			"rate_limit", cfg.RateLimit != nil && cfg.RateLimit.Enabled,
 			"audit", cfg.Audit != nil && cfg.Audit.Enabled,
 			"watch", *watchFlag,
@@ -495,12 +498,54 @@ func hostRejectReason(host string) string {
 	return fmt.Sprintf("%s: Host %q is not in allowed_hosts", httperr.CodeHostNotAllowed, host)
 }
 
+// authOn reports whether requests to /mcp/ must carry a credential: auth is
+// enabled with a type other than "none". An enabled block with type "none"
+// checks nothing, so it counts as off in the startup log and in
+// rebindingWarning.
+func authOn(cfg *config.Config) bool {
+	return cfg.Auth != nil && cfg.Auth.Enabled && cfg.Auth.Type != "none"
+}
+
+// authIgnoredWarning returns a warning when the auth block looks set up
+// (a type, token, clients, header or oauth section) but enabled is not
+// true, so none of it is used and the gateway takes requests without
+// credentials. It is a warning and not an error so that a config which
+// parks a disabled block keeps loading. It returns "" when there is
+// nothing to warn about, including for type "none", which asks for no auth
+// anyway. The warning names the keys that are set, never their values.
+func authIgnoredWarning(cfg *config.Config) string {
+	a := cfg.Auth
+	if a == nil || a.Enabled || a.Type == "none" {
+		return ""
+	}
+	var set []string
+	if a.Type != "" {
+		set = append(set, "type")
+	}
+	if a.Token != "" {
+		set = append(set, "token")
+	}
+	if len(a.Clients) > 0 {
+		set = append(set, "clients")
+	}
+	if a.Header != "" {
+		set = append(set, "header")
+	}
+	if a.OAuth != nil {
+		set = append(set, "oauth")
+	}
+	if len(set) == 0 {
+		return ""
+	}
+	return "auth block sets " + strings.Join(set, ", ") + " but auth.enabled is not true, so it is ignored and requests need no credentials. Set auth.enabled: true to turn auth on, or remove the block"
+}
+
 // rebindingWarning returns a warning when a web page can reach an
 // unauthenticated gateway through DNS rebinding: auth is off, the Host check
 // is not active, and the gateway listens on loopback (allowed_hosts has "*")
 // or on all interfaces. It returns "" when there is nothing to warn about.
 func rebindingWarning(cfg *config.Config) string {
-	if cfg.Auth != nil && cfg.Auth.Enabled {
+	if authOn(cfg) {
 		return ""
 	}
 	if hostMatcher(cfg).Active() {
@@ -730,6 +775,9 @@ func (r *reloader) apply(newCfg *config.Config) {
 	if w := rebindingWarning(newCfg); w != "" {
 		slog.Warn(w, "listen", newCfg.Listen)
 	}
+	if w := authIgnoredWarning(newCfg); w != "" {
+		slog.Warn(w)
+	}
 	h, newAudit := buildHandler(newCfg, r.mc, r.ts, r.bm, r.sm, r.cs)
 	r.handler.swap(h)
 	// Stop child processes for stdio servers dropped from the config.
@@ -753,7 +801,7 @@ func (r *reloader) apply(newCfg *config.Config) {
 	r.auditMu.Unlock()
 	slog.Info("config reloaded",
 		"servers", len(newCfg.Servers),
-		"auth", newCfg.Auth != nil && newCfg.Auth.Enabled,
+		"auth", authOn(newCfg),
 		"rate_limit", newCfg.RateLimit != nil && newCfg.RateLimit.Enabled,
 		"audit", newCfg.Audit != nil && newCfg.Audit.Enabled,
 	)
