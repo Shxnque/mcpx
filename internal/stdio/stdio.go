@@ -317,10 +317,12 @@ const writeChunk = 16 << 10
 
 // writeLocked writes one line to the child's stdin. A child that has stopped
 // reading its stdin blocks the write once the pipe is full, and mu is held
-// here, so a stalled write is bounded: the line goes out in chunks, and if the
-// child accepts no chunk for stall, it is killed and its stdin closed, which
-// ends the write. A child that reads slowly but steadily is left alone however
-// long the whole line takes. The kill is needed because part of the line may
+// here, so a stalled write is bounded: the line goes out in chunks of
+// writeChunk, and if the child does not take a further chunk within stall, it
+// is killed and its stdin closed, which ends the write. Progress is counted in
+// whole chunks, so a child that drains less than writeChunk per stall is killed
+// too; one that reads slowly but keeps to that rate is left alone however long
+// the whole line takes. The kill is needed because part of the line may
 // already be in the pipe and the stream is then no longer usable; a later
 // call respawns the child. Closing stdin covers a descendant that still holds
 // the read end after the kill.
@@ -329,22 +331,31 @@ func (c *Client) writeLocked(line []byte, stall time.Duration) error {
 		return errors.New("stdio client closed")
 	}
 	stdin, proc := c.stdin, c.proc
+	// fired makes the kill happen once: Reset on a timer that has just fired
+	// would arm it again.
+	var fired atomic.Bool
 	watchdog := time.AfterFunc(stall, func() {
+		if !fired.CompareAndSwap(false, true) {
+			return
+		}
 		proc.killGroup()
 		_ = stdin.Close()
 	})
 	var err error
-	fired := false
-	for buf := append(line, '\n'); len(buf) > 0 && err == nil && !fired; {
+	for buf := append(line, '\n'); len(buf) > 0 && err == nil && !fired.Load(); {
 		var n int
 		n, err = stdin.Write(buf[:min(len(buf), writeChunk)])
 		buf = buf[n:]
-		// Reset reports false when the watchdog has already fired.
-		fired = !watchdog.Reset(stall)
+		if !fired.Load() {
+			watchdog.Reset(stall)
+		}
 	}
-	if !watchdog.Stop() || fired {
+	if !watchdog.Stop() || fired.Load() {
 		// The watchdog fired, so the child is gone whatever Write returned.
-		err = fmt.Errorf("the server accepted no input on its stdin for %s and was stopped", stall)
+		// If it fired just after the last chunk went through, the child had in
+		// fact taken everything; the message is then slightly off, but the
+		// call has failed all the same.
+		err = fmt.Errorf("the server took no further %d KiB of input from its stdin within %s and was stopped", writeChunk>>10, stall)
 	}
 	if err != nil {
 		c.lastErr = err
