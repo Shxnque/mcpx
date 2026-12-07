@@ -275,7 +275,7 @@ func (c *Client) Notify(body []byte) error {
 	if err := c.ensureStartedLocked(); err != nil {
 		return err
 	}
-	return c.writeLocked(line)
+	return c.writeLocked(line, c.requestTimeout())
 }
 
 // sendCall registers the pending reply slot and writes the request, both
@@ -295,7 +295,7 @@ func (c *Client) sendCall(req wireMsg, id uint64) (chan callResult, error) {
 	c.pmu.Lock()
 	c.pending[id] = pendingCall{gen: c.gen, ch: ch}
 	c.pmu.Unlock()
-	if err := c.writeLocked(line); err != nil {
+	if err := c.writeLocked(line, c.requestTimeout()); err != nil {
 		c.pmu.Lock()
 		delete(c.pending, id)
 		c.pmu.Unlock()
@@ -311,26 +311,40 @@ func (c *Client) requestTimeout() time.Duration {
 	return defaultRequestTimeout
 }
 
+// writeChunk is how much of a line is written to the child's stdin at a time,
+// so that progress can be told apart from a stall (see writeLocked).
+const writeChunk = 16 << 10
+
 // writeLocked writes one line to the child's stdin. A child that has stopped
 // reading its stdin blocks the write once the pipe is full, and mu is held
-// here, so the write is bounded: after the request timeout the child is killed
-// and its stdin closed, which ends the write. The kill is needed anyway, since
-// part of the line may already be in the pipe and the stream is then no longer
-// usable; the next call respawns the child. Closing stdin covers a descendant
-// that still holds the read end after the kill.
-func (c *Client) writeLocked(line []byte) error {
+// here, so a stalled write is bounded: the line goes out in chunks, and if the
+// child accepts no chunk for stall, it is killed and its stdin closed, which
+// ends the write. A child that reads slowly but steadily is left alone however
+// long the whole line takes. The kill is needed because part of the line may
+// already be in the pipe and the stream is then no longer usable; a later
+// call respawns the child. Closing stdin covers a descendant that still holds
+// the read end after the kill.
+func (c *Client) writeLocked(line []byte, stall time.Duration) error {
 	if c.closing.Load() {
 		return errors.New("stdio client closed")
 	}
-	stdin, proc, timeout := c.stdin, c.proc, c.requestTimeout()
-	watchdog := time.AfterFunc(timeout, func() {
+	stdin, proc := c.stdin, c.proc
+	watchdog := time.AfterFunc(stall, func() {
 		proc.killGroup()
 		_ = stdin.Close()
 	})
-	_, err := stdin.Write(append(line, '\n'))
-	if !watchdog.Stop() {
+	var err error
+	fired := false
+	for buf := append(line, '\n'); len(buf) > 0 && err == nil && !fired; {
+		var n int
+		n, err = stdin.Write(buf[:min(len(buf), writeChunk)])
+		buf = buf[n:]
+		// Reset reports false when the watchdog has already fired.
+		fired = !watchdog.Reset(stall)
+	}
+	if !watchdog.Stop() || fired {
 		// The watchdog fired, so the child is gone whatever Write returned.
-		err = fmt.Errorf("the server did not read its stdin for %s and was stopped", timeout)
+		err = fmt.Errorf("the server accepted no input on its stdin for %s and was stopped", stall)
 	}
 	if err != nil {
 		c.lastErr = err
@@ -440,7 +454,7 @@ func (c *Client) replayInitLocked() error {
 		delete(c.pending, id)
 		c.pmu.Unlock()
 	}()
-	if err := c.writeLocked(line); err != nil {
+	if err := c.writeLocked(line, initReplayTimeout); err != nil {
 		return err
 	}
 	timer := time.NewTimer(initReplayTimeout)
@@ -458,7 +472,7 @@ func (c *Client) replayInitLocked() error {
 		return errors.New("initialize replay timed out")
 	}
 	if c.initNote != nil {
-		return c.writeLocked(c.initNote)
+		return c.writeLocked(c.initNote, initReplayTimeout)
 	}
 	return nil
 }

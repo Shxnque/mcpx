@@ -38,6 +38,26 @@ func errWithin(t *testing.T, what string, done <-chan error, d time.Duration) {
 	}
 }
 
+// waitPending returns once a call is registered and its write has had time to
+// fill the pipe and block (the write follows the registration at once).
+func waitPending(t *testing.T, c *Client) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		c.pmu.Lock()
+		n := len(c.pending)
+		c.pmu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("call never became pending")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+}
+
 // A server that stops reading stdin must not block a call past
 // request_timeout, nor the calls queued behind it (issue #179).
 func TestCallToServerNotReadingStdinTimesOut(t *testing.T) {
@@ -45,6 +65,7 @@ func TestCallToServerNotReadingStdinTimesOut(t *testing.T) {
 
 	bigDone := make(chan error, 1)
 	go func() { _, err := c.Call(context.Background(), bigCall()); bigDone <- err }()
+	waitPending(t, c) // so the small call queues behind the blocked write
 	smallDone := make(chan error, 1)
 	go func() {
 		_, err := c.Call(context.Background(), []byte(`{"jsonrpc":"2.0","id":8,"method":"test/hang"}`))
@@ -76,21 +97,7 @@ func TestCloseWhileWriteBlocked(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() { _, err := c.Call(context.Background(), bigCall()); done <- err }()
-	// Wait until the call is registered; the write follows at once.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		c.pmu.Lock()
-		n := len(c.pending)
-		c.pmu.Unlock()
-		if n > 0 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("call never became pending")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	time.Sleep(50 * time.Millisecond)
+	waitPending(t, c)
 
 	closeWithin(t, c, shutdownGrace+3*time.Second)
 	errWithin(t, "Call during Close", done, 5*time.Second)
@@ -103,4 +110,29 @@ func TestNotifyToServerNotReadingStdinTimesOut(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- c.Notify(note) }()
 	errWithin(t, "Notify", done, 5*time.Second)
+}
+
+// A server that reads slowly but steadily is healthy: the bound is on a write
+// that makes no progress, not on how long the whole write takes.
+func TestSlowButSteadyReaderIsNotKilled(t *testing.T) {
+	cfg := helperConfig(t)
+	cfg.Env["MCPX_STDIO_SLOW_STDIN"] = "1"
+	cfg.RequestTimeout = 400 * time.Millisecond
+	c := NewClient("slow", cfg)
+	t.Cleanup(func() { c.Close() })
+
+	// 512 KiB at 8 KiB per 20ms takes over a second, far past request_timeout.
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"test/len","params":"` + strings.Repeat("a", 512<<10) + `"}`)
+	start := time.Now()
+	resp, err := c.Call(context.Background(), body)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Call to a slow but steady reader failed after %s: %v", elapsed, err)
+	}
+	if !strings.Contains(string(resp), `"result":524290`) {
+		t.Errorf("server did not get the whole request: %.200s", resp)
+	}
+	if elapsed <= cfg.RequestTimeout {
+		t.Fatalf("write took %s, not longer than request_timeout %s: the test proves nothing", elapsed, cfg.RequestTimeout)
+	}
 }
